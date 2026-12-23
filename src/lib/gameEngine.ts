@@ -22,8 +22,8 @@ export const DEFAULT_SETTINGS: RoomSettings = {
   targetScore: 10,
   useRoundLimit: false,
   maxRounds: 10,
-  clueTimerSec: 60,
-  guessTimerSec: 60,
+  clueTimerSec: 0,
+  guessTimerSec: 0,
   enabledCategories: [
     "general",
     "food",
@@ -125,7 +125,12 @@ function getNextPsychicId(
   if (gameMode === "teams") {
     const teamPlayers = pool.filter((p) => p.team === activeTeam);
     if (teamPlayers.length > 0) {
-      // Rotate smoothly through members of activeTeam
+      const prevIdxInTeam = teamPlayers.findIndex(
+        (p) => p.id === previousPsychicId
+      );
+      if (prevIdxInTeam !== -1) {
+        return teamPlayers[(prevIdxInTeam + 1) % teamPlayers.length].id;
+      }
       const idx = Math.floor((roundNumber - 1) / 2) % teamPlayers.length;
       return teamPlayers[idx].id;
     }
@@ -138,11 +143,19 @@ function getNextPsychicId(
 
 export function startNewMatch(state: GameState): GameState {
   const resetPlayers = state.players.map((p) => ({ ...p, score: 0 }));
-  const firstTeam: TeamId = "A";
+  const activePool =
+    state.connection === "local"
+      ? resetPlayers
+      : resetPlayers.filter((p) => p.connected);
+  const pool = activePool.length > 0 ? activePool : resetPlayers;
+
+  const hasTeamA = pool.some((p) => p.team === "A");
+  const firstTeam: TeamId =
+    state.settings.gameMode === "teams" && !hasTeamA ? "B" : "A";
   const firstPsychic =
     state.settings.gameMode === "teams"
-      ? resetPlayers.find((p) => p.team === "A")?.id ?? resetPlayers[0]?.id ?? ""
-      : resetPlayers[0]?.id ?? "";
+      ? pool.find((p) => p.team === firstTeam)?.id ?? pool[0]?.id ?? ""
+      : pool[0]?.id ?? "";
 
   const coopInitialCards =
     state.settings.targetScore <= 10
@@ -275,6 +288,40 @@ export function getFfaGuessers(state: GameState): Player[] {
   );
 }
 
+/**
+ * Returns connected teammates on activeTeam (excluding the Psychic) who should
+ * turn the dial in standard 2-Team Wavelength.
+ */
+export function getActiveTeamTeammates(state: GameState): Player[] {
+  return state.players.filter(
+    (p) =>
+      p.team === state.activeTeam &&
+      p.id !== state.psychicId &&
+      (state.connection === "local" || p.connected)
+  );
+}
+
+/**
+ * Returns the players allowed to turn the dial during the "guessing" phase.
+ * Safety fallback: in 2-Team mode, if the active team has only 1 player (the Psychic,
+ * e.g. 1v1 online or teammate disconnected), all other connected non-psychic players
+ * become the guesser so the round NEVER deadlocks waiting for a timer!
+ */
+export function getActiveDialGuessers(state: GameState): {
+  guessers: Player[];
+  isSoloTeamFallback: boolean;
+} {
+  const nonPsychics = getFfaGuessers(state);
+  if (state.settings.gameMode !== "teams") {
+    return { guessers: nonPsychics, isSoloTeamFallback: false };
+  }
+  const teammates = getActiveTeamTeammates(state);
+  if (teammates.length > 0) {
+    return { guessers: teammates, isSoloTeamFallback: false };
+  }
+  return { guessers: nonPsychics, isSoloTeamFallback: true };
+}
+
 export function lockGuess(
   state: GameState,
   playerId: string,
@@ -314,8 +361,21 @@ export function lockGuess(
     };
   }
 
-  // 2-Team mode: go to opponent Left/Right steal if enabled
-  if (state.settings.gameMode === "teams" && state.settings.enableSteal) {
+  // 2-Team mode: go to opponent Left/Right steal ONLY if enabled AND active team had teammates
+  // (in a 1v1 fallback where the opposing player already turned the dial, skip steal!)
+  const { isSoloTeamFallback } = getActiveDialGuessers(state);
+  const opposingTeamHasPlayers = state.players.some(
+    (p) =>
+      p.team !== state.activeTeam &&
+      (state.connection === "local" || p.connected)
+  );
+
+  if (
+    state.settings.gameMode === "teams" &&
+    state.settings.enableSteal &&
+    !isSoloTeamFallback &&
+    opposingTeamHasPlayers
+  ) {
     return {
       ...state,
       dialAngle: clamped,
@@ -325,11 +385,56 @@ export function lockGuess(
     };
   }
 
-  // Co-op or 2-Team without steal -> reveal immediately
+  // Co-op, solo-team fallback, or 2-Team without steal -> reveal immediately
   return resolveRoundReveal({
     ...state,
     dialAngle: clamped,
   });
+}
+
+export function skipOpponentSteal(state: GameState): GameState {
+  if (state.phase !== "opponent_steal") return state;
+  return resolveRoundReveal({
+    ...state,
+    stealGuess: null,
+  });
+}
+
+export function forceRevealNow(state: GameState): GameState {
+  if (state.phase === "guessing" || state.phase === "opponent_steal") {
+    return resolveRoundReveal(state);
+  }
+  return state;
+}
+
+export function endMatchNow(state: GameState): GameState {
+  if (state.phase === "lobby" || state.phase === "game_over") return state;
+  const { gameMode, targetScore } = state.settings;
+  let winnerText = "GG!";
+  if (gameMode === "teams") {
+    if (state.teamScores.A > state.teamScores.B) {
+      winnerText = state.teamNames.A;
+    } else if (state.teamScores.B > state.teamScores.A) {
+      winnerText = state.teamNames.B;
+    } else {
+      winnerText = "Tie Game!";
+    }
+  } else if (gameMode === "coop") {
+    winnerText =
+      state.coopScore >= targetScore
+        ? `Co-op Victory! (${state.coopScore} pts)`
+        : `Co-op Score: ${state.coopScore} / ${targetScore}`;
+  } else {
+    const topPlayer = [...state.players].sort((a, b) => b.score - a.score)[0];
+    winnerText = topPlayer ? topPlayer.name : "Winner";
+  }
+
+  return {
+    ...state,
+    phase: "game_over",
+    timerEndsAt: null,
+    winnerText,
+  };
 }
 
 export function submitOpponentSteal(

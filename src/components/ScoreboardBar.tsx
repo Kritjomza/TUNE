@@ -1,54 +1,25 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React from "react";
 import { motion } from "framer-motion";
 import { Clock, Crown, Layers, Sparkles } from "lucide-react";
-import { sfx } from "@/lib/audio";
 import { UI_TEXT } from "@/lib/i18n";
 import type { GameState, Language } from "@/types/game";
 
 interface ScoreboardBarProps {
   state: GameState;
   lang: Language;
-  onTimerExpired?: () => void;
+  secondsLeft?: number | null;
   compact?: boolean;
 }
 
 export function ScoreboardBar({
   state,
   lang,
-  onTimerExpired,
+  secondsLeft = null,
   compact = false,
 }: ScoreboardBarProps) {
   const t = UI_TEXT[lang];
-  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
-  const expiredCalledRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!state.timerEndsAt) {
-      setSecondsLeft(null);
-      return;
-    }
-
-    const endsAt = state.timerEndsAt;
-    const tick = () => {
-      const rem = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
-      setSecondsLeft((prev) => {
-        if (prev !== rem && rem > 0 && rem <= 5) {
-          sfx.playTimerTick(rem <= 3);
-        }
-        return rem;
-      });
-      if (rem === 0 && expiredCalledRef.current !== endsAt) {
-        expiredCalledRef.current = endsAt;
-        onTimerExpired?.();
-      }
-    };
-
-    tick();
-    const interval = setInterval(tick, 250);
-    return () => clearInterval(interval);
-  }, [state.timerEndsAt, onTimerExpired]);
 
   const goalLabel = state.settings.useRoundLimit
     ? `${t.round} ${state.roundNumber}/${state.settings.maxRounds}`

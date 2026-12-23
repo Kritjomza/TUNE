@@ -1,5 +1,7 @@
 "use client";
 
+import { bgm } from "@/lib/bgm";
+
 /**
  * Tactile Web Audio API Synthesizer for Toybox-Stationery Game SFX.
  * Zero external audio files required — crisp, low-latency, playful acoustic tones.
@@ -217,6 +219,7 @@ class StationeryAudioEngine {
 
   /** Musical reveal chord scaled to points earned (0, 2, 3, or 4 bullseye!) */
   public playReveal(points: number): void {
+    bgm.duck(points === 4 ? 1.1 : 0.8);
     const ctx = this.getCtx();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -273,6 +276,7 @@ class StationeryAudioEngine {
 
   /** Game Over upbeat victory fanfare */
   public playVictoryFanfare(): void {
+    bgm.duck(1.35);
     const ctx = this.getCtx();
     if (!ctx) return;
     const now = ctx.currentTime;

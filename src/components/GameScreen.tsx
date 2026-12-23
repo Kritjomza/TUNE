@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import confetti from "canvas-confetti";
 import {
@@ -9,7 +9,10 @@ import {
   Check,
   Eye,
   EyeOff,
+  FastForward,
+  Flag,
   Lock,
+  Mic,
   RefreshCw,
   RotateCcw,
   Send,
@@ -19,7 +22,7 @@ import {
 } from "lucide-react";
 import { sfx } from "@/lib/audio";
 import { UI_TEXT } from "@/lib/i18n";
-import { getFfaGuessers } from "@/lib/gameEngine";
+import { getActiveDialGuessers, getFfaGuessers } from "@/lib/gameEngine";
 import { PassDeviceOverlay } from "@/components/PassDeviceOverlay";
 import { ReactionBar } from "@/components/ReactionStickers";
 import { ScoreboardBar } from "@/components/ScoreboardBar";
@@ -39,7 +42,10 @@ interface GameScreenProps {
   onDialChange: (angle: number) => void;
   onLockGuess: (playerId: string, angle: number) => void;
   onSubmitSteal: (side: "left" | "right") => void;
+  onSkipSteal: () => void;
+  onForceReveal: () => void;
   onNextRound: () => void;
+  onEndGame: () => void;
   onPlayAgain: () => void;
   onBackToLobby: () => void;
   onSendReaction: (reaction: ReactionId) => void;
@@ -56,7 +62,10 @@ export function GameScreen({
   onDialChange,
   onLockGuess,
   onSubmitSteal,
+  onSkipSteal,
+  onForceReveal,
   onNextRound,
+  onEndGame,
   onPlayAgain,
   onBackToLobby,
   onSendReaction,
@@ -66,8 +75,11 @@ export function GameScreen({
   const [isPeekingLocal, setIsPeekingLocal] = useState(false);
   const [localAngle, setLocalAngle] = useState(90);
   const [showStamp, setShowStamp] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+
   const revealedRoundRef = useRef<number>(-1);
   const gameOverCelebratedRef = useRef(false);
+  const expiredCalledRef = useRef<number | null>(null);
 
   const psychic = state.players.find((p) => p.id === state.psychicId);
   const isOnline = state.connection === "online";
@@ -75,6 +87,11 @@ export function GameScreen({
   const isMePsychic = !isOnline || state.psychicId === localPlayerId;
 
   const ffaGuessers = useMemo(() => getFfaGuessers(state), [state]);
+  const { guessers: activeDialGuessers, isSoloTeamFallback } = useMemo(
+    () => getActiveDialGuessers(state),
+    [state]
+  );
+
   const currentLocalFfaGuesser =
     !isOnline && state.settings.gameMode === "ffa"
       ? ffaGuessers[state.localFfaTurnIndex]
@@ -85,15 +102,10 @@ export function GameScreen({
     state.settings.gameMode === "ffa" &&
     Boolean(state.ffaGuesses[localPlayerId]?.locked);
 
+  // Reset local dial to center when starting a new guessing round (or next local FFA guesser)
   useEffect(() => {
-    if (state.phase === "guessing") {
-      if (state.settings.gameMode === "ffa") {
-        setLocalAngle(90);
-      } else {
-        setLocalAngle(state.dialAngle);
-      }
-    } else if (state.phase === "opponent_steal" || state.phase === "reveal") {
-      setLocalAngle(state.dialAngle);
+    if (state.phase === "guessing" && state.settings.gameMode === "ffa") {
+      setLocalAngle(90);
     }
   }, [
     state.phase,
@@ -102,15 +114,16 @@ export function GameScreen({
     state.settings.gameMode,
   ]);
 
+  // Sync shared dial angle in non-FFA modes (and on steal/reveal phases)
   useEffect(() => {
     if (
-      isOnline &&
-      state.settings.gameMode !== "ffa" &&
-      state.phase === "guessing"
+      state.phase === "opponent_steal" ||
+      state.phase === "reveal" ||
+      (state.phase === "guessing" && state.settings.gameMode !== "ffa")
     ) {
       setLocalAngle(state.dialAngle);
     }
-  }, [isOnline, state.settings.gameMode, state.phase, state.dialAngle]);
+  }, [state.phase, state.settings.gameMode, state.dialAngle]);
 
   useEffect(() => {
     if (state.phase === "psychic_clue") {
@@ -118,6 +131,61 @@ export function GameScreen({
       setIsPeekingLocal(false);
     }
   }, [state.phase, state.roundNumber]);
+
+  const handleTimerExpired = useCallback(() => {
+    if (state.connection === "online" && !isHost) return;
+    if (state.phase === "psychic_clue") {
+      onSubmitClue(
+        clueDraft.trim() ||
+          (lang === "th" ? "🗣️ บอกคำใบ้ด้วยเสียง" : "🗣️ Spoken Clue")
+      );
+    } else if (state.phase === "guessing") {
+      if (state.settings.gameMode === "ffa") {
+        onForceReveal();
+      } else {
+        onLockGuess(localPlayerId, localAngle);
+      }
+    }
+  }, [
+    state.connection,
+    state.phase,
+    state.settings.gameMode,
+    isHost,
+    clueDraft,
+    lang,
+    localPlayerId,
+    localAngle,
+    onSubmitClue,
+    onForceReveal,
+    onLockGuess,
+  ]);
+
+  // Single authoritative countdown timer (fixes duplicate ticks & double expiry)
+  useEffect(() => {
+    if (!state.timerEndsAt) {
+      setSecondsLeft(null);
+      return;
+    }
+
+    const endsAt = state.timerEndsAt;
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+      setSecondsLeft((prev) => {
+        if (prev !== rem && rem > 0 && rem <= 5) {
+          sfx.playTimerTick(rem <= 3);
+        }
+        return rem;
+      });
+      if (rem === 0 && expiredCalledRef.current !== endsAt) {
+        expiredCalledRef.current = endsAt;
+        handleTimerExpired();
+      }
+    };
+
+    tick();
+    const interval = setInterval(tick, 250);
+    return () => clearInterval(interval);
+  }, [state.timerEndsAt, handleTimerExpired]);
 
   // Dramatic Shutter Reveal choreography + Bullseye confetti cannon
   useEffect(() => {
@@ -193,18 +261,15 @@ export function GameScreen({
     if (state.settings.gameMode === "ffa") {
       return !isMePsychic && !hasMyFfaLocked;
     }
-    if (state.settings.gameMode === "coop") {
-      return !isMePsychic;
-    }
-    return !isMePsychic && me?.team === state.activeTeam;
+    return activeDialGuessers.some((g) => g.id === localPlayerId);
   }, [
     state.phase,
     isOnline,
     state.settings.gameMode,
     isMePsychic,
     hasMyFfaLocked,
-    me?.team,
-    state.activeTeam,
+    activeDialGuessers,
+    localPlayerId,
   ]);
 
   const canSubmitSteal = useMemo(() => {
@@ -259,23 +324,196 @@ export function GameScreen({
     onSubmitClue(clueDraft.trim());
   };
 
-  const handleTimerExpired = () => {
-    if (state.connection === "online" && !isHost) return;
-    if (state.phase === "psychic_clue") {
-      onSubmitClue(clueDraft.trim() || "...");
-    } else if (state.phase === "guessing") {
-      if (state.settings.gameMode === "ffa") {
-        const remaining = ffaGuessers.find(
-          (g) => !state.ffaGuesses[g.id]?.locked
-        );
-        if (remaining) {
-          onLockGuess(remaining.id, localAngle);
-        }
-      } else {
-        onLockGuess(localPlayerId, localAngle);
-      }
-    }
+  const handleSpokenClueSubmit = () => {
+    sfx.playLockIn();
+    setIsPeekingLocal(false);
+    onSubmitClue(
+      lang === "th" ? "🗣️ บอกคำใบ้ด้วยเสียง" : "🗣️ Spoken Clue"
+    );
   };
+
+  const activeTeamName =
+    state.activeTeam === "A" ? state.teamNames.A : state.teamNames.B;
+  const opposingTeamName =
+    state.activeTeam === "A" ? state.teamNames.B : state.teamNames.A;
+  const guesserNamesList = activeDialGuessers.map((g) => g.name).join(", ");
+
+  // Phase stepper steps
+  const showStealStep =
+    state.settings.gameMode === "teams" &&
+    state.settings.enableSteal &&
+    !isSoloTeamFallback;
+
+  const steps = useMemo(() => {
+    const base = [
+      {
+        id: "psychic_clue",
+        label: lang === "th" ? "1. ใบ้คำ" : "1. Clue",
+      },
+      {
+        id: "guessing",
+        label: lang === "th" ? "2. หมุนเข็ม" : "2. Dial",
+      },
+    ];
+    if (showStealStep) {
+      base.push({
+        id: "opponent_steal",
+        label: lang === "th" ? "3. แย่งแต้ม" : "3. Steal",
+      });
+    }
+    base.push({
+      id: "reveal",
+      label: showStealStep
+        ? lang === "th"
+          ? "4. เฉลย"
+          : "4. Reveal"
+        : lang === "th"
+        ? "3. เฉลย"
+        : "3. Reveal",
+    });
+    return base;
+  }, [lang, showStealStep]);
+
+  const currentStepIndex = Math.max(
+    0,
+    steps.findIndex((s) => s.id === state.phase)
+  );
+
+  // Crystal-clear role banner tailored to THIS player's exact role right now
+  const roleBanner = useMemo(() => {
+    if (state.phase === "psychic_clue") {
+      if (isMePsychic) {
+        return {
+          tone: "amber" as const,
+          badge: lang === "th" ? "ตาคุณเป็น ผู้ใบ้" : "YOU ARE THE PSYCHIC",
+          text: isOnline
+            ? lang === "th"
+              ? "ดูโซนสีบนหน้าปัด (มีแค่คุณที่เห็น) แล้วส่งคำใบ้ 1 คำ/วลี!"
+              : "Only you see the colored target — give 1 clue to guide the dial!"
+            : lang === "th"
+            ? `${psychic?.name ?? "ผู้ใบ้"} กดค้างเพื่อแอบดูเป้า แล้วส่งคำใบ้!`
+            : `${psychic?.name ?? "Psychic"}: Hold to peek at the target, then give a clue!`,
+        };
+      }
+      return {
+        tone: "neutral" as const,
+        badge: lang === "th" ? "รอผู้ใบ้" : "WAITING FOR CLUE",
+        text:
+          lang === "th"
+            ? `กำลังรอ ${psychic?.name ?? "ผู้ใบ้"} ดูเป้าและคิดคำใบ้...`
+            : `Waiting for ${psychic?.name ?? "Psychic"} to peek and send a clue...`,
+      };
+    }
+
+    if (state.phase === "guessing") {
+      if (canMoveDial) {
+        return {
+          tone: "emerald" as const,
+          badge: lang === "th" ? "ตาคุณ หมุนเข็ม!" : "YOUR TURN TO DIAL!",
+          text: isSoloTeamFallback
+            ? lang === "th"
+              ? `ทีมผู้ใบ้มี 1 คน — ลากเข็มให้ตรงใจ ${psychic?.name ?? "ผู้ใบ้"} แล้วกดล็อกเลย!`
+              : `Solo team round — drag the needle to match ${psychic?.name ?? "Psychic"} and lock in!`
+            : lang === "th"
+            ? "ลากเข็มไปยังจุดที่คิดว่าเป็นคำตอบ แล้วกดปุ่มล็อกคำตอบได้เลย!"
+            : "Drag the needle to match the clue, then hit Lock In!",
+        };
+      }
+      if (isOnline && isMePsychic) {
+        return {
+          tone: "amber" as const,
+          badge: lang === "th" ? "คุณคือ ผู้ใบ้" : "YOU ARE THE PSYCHIC",
+          text:
+            lang === "th"
+              ? `นั่งลุ้นดู ${guesserNamesList || "เพื่อน"} หมุนเข็ม (ห้ามแอบบอกใบ้เพิ่มนะ!)`
+              : `Watch ${guesserNamesList || "your team"} tune the dial — keep a poker face!`,
+        };
+      }
+      if (hasMyFfaLocked) {
+        return {
+          tone: "emerald" as const,
+          badge: lang === "th" ? "ล็อกคำตอบแล้ว" : "LOCKED IN",
+          text:
+            lang === "th"
+              ? "รอเพื่อนคนอื่นล็อกคำตอบให้ครบ..."
+              : "Waiting for other players to lock in...",
+        };
+      }
+      return {
+        tone: "neutral" as const,
+        badge:
+          lang === "th"
+            ? `ตาของ ${activeTeamName}`
+            : `${activeTeamName}'S TURN`,
+        text:
+          lang === "th"
+            ? `${guesserNamesList || activeTeamName} กำลังหมุนเข็ม... (เดี๋ยวตาทีมคุณทายซ้าย/ขวาแย่งแต้ม!)`
+            : `${guesserNamesList || activeTeamName} is tuning the dial... (your steal call is next!)`,
+      };
+    }
+
+    if (state.phase === "opponent_steal") {
+      if (canSubmitSteal) {
+        return {
+          tone: "coral" as const,
+          badge:
+            lang === "th"
+              ? `ตา ${opposingTeamName} แย่งแต้ม!`
+              : `${opposingTeamName} STEAL!`,
+          text:
+            lang === "th"
+              ? "คิดว่าเป้าจริงอยู่ฝั่ง ซ้าย หรือ ขวา ของเข็มนี้? (ทายถูกได้ +1 แต้ม!)"
+              : "Is the hidden target LEFT or RIGHT of the needle? (+1 bonus pt!)",
+        };
+      }
+      return {
+        tone: "neutral" as const,
+        badge: lang === "th" ? "รอฝั่งตรงข้ามแย่งแต้ม" : "OPPONENT STEAL",
+        text:
+          lang === "th"
+            ? `กำลังรอทีม ${opposingTeamName} เลือกว่าเป้าอยู่ซ้ายหรือขวา...`
+            : `Waiting for ${opposingTeamName} to call Left or Right...`,
+      };
+    }
+
+    // reveal
+    return {
+      tone: "emerald" as const,
+      badge: lang === "th" ? "เปิดม่านเฉลย!" : "SHUTTER REVEAL!",
+      text:
+        lang === "th"
+          ? `สรุปคะแนนรอบที่ ${state.roundNumber} — พร้อมแล้วกดไปรอบถัดไปได้เลย`
+          : `Round ${state.roundNumber} scored — hit Next Round when ready!`,
+    };
+  }, [
+    state.phase,
+    state.roundNumber,
+    isMePsychic,
+    isOnline,
+    lang,
+    psychic?.name,
+    canMoveDial,
+    isSoloTeamFallback,
+    guesserNamesList,
+    hasMyFfaLocked,
+    activeTeamName,
+    opposingTeamName,
+    canSubmitSteal,
+  ]);
+
+  const bannerToneClasses = {
+    emerald: "border-[#2FA376]/50 bg-[#DFF6EC] text-[#175B40]",
+    amber: "border-[#F5B027]/55 bg-[#FFF4D6] text-[#7D4F00]",
+    coral: "border-[#FF6B5B]/55 bg-[#FFE8E4] text-[#A83226]",
+    neutral: "border-[#38312B]/16 bg-[#FAF6ED] text-[#4A423B]",
+  }[roleBanner.tone];
+
+  const badgeToneClasses = {
+    emerald: "bg-[#2FA376] text-white",
+    amber: "bg-[#E59710] text-white",
+    coral: "bg-[#FF6B5B] text-white",
+    neutral: "bg-[#38312B]/12 text-[#27221E]",
+  }[roleBanner.tone];
 
   // GAME OVER CELEBRATION PODIUM
   if (state.phase === "game_over") {
@@ -445,21 +683,17 @@ export function GameScreen({
   // PASS TO PSYCHIC PRIVACY CURTAIN (Local Mode)
   if (state.phase === "pass_to_psychic") {
     return (
-      <main className="mx-auto max-w-4xl px-4 pb-14 pt-4 sm:px-6 space-y-4">
+      <main className="mx-auto max-w-4xl space-y-4 px-4 pb-14 pt-4 sm:px-6">
         <ScoreboardBar
           state={state}
           lang={lang}
-          onTimerExpired={handleTimerExpired}
+          secondsLeft={secondsLeft}
         />
         <PassDeviceOverlay
           lang={lang}
           psychicName={psychic?.name ?? "Psychic"}
           teamLabel={
-            state.settings.gameMode === "teams"
-              ? state.activeTeam === "A"
-                ? state.teamNames.A
-                : state.teamNames.B
-              : undefined
+            state.settings.gameMode === "teams" ? activeTeamName : undefined
           }
           onConfirm={onConfirmPass}
         />
@@ -468,28 +702,67 @@ export function GameScreen({
   }
 
   // ACTIVE GAME TABLETOP COCKPIT
-  // Mobile & Portrait iPad: clean stacked flow
-  // Landscape iPad & Desktop (lg:): zero-scroll 2-column tabletop console!
   return (
-    <main className="mx-auto max-w-6xl px-3.5 pb-12 pt-3.5 sm:px-6 lg:pt-5">
-      {/* Mobile / Portrait iPad Scoreboard (hidden on lg where it sits in side console) */}
+    <main className="mx-auto max-w-6xl px-3.5 pb-12 pt-3 sm:px-6 lg:pt-4">
+      {/* Compact Visual Round Stepper */}
+      <div className="mb-3 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+        {steps.map((step, idx) => {
+          const isActive = idx === currentStepIndex;
+          const isDone = idx < currentStepIndex;
+          return (
+            <React.Fragment key={step.id}>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-bold transition-all sm:text-xs ${
+                  isActive
+                    ? "bg-[#27221E] text-[#FAF6ED] shadow-xs"
+                    : isDone
+                    ? "bg-[#DFF6EC] text-[#207A57]"
+                    : "bg-[#F5EFE2] text-[#93877C]"
+                }`}
+              >
+                {isDone && <Check className="h-3 w-3" />}
+                {step.label}
+              </span>
+              {idx < steps.length - 1 && (
+                <span className="text-xs font-bold text-[#CFC4B2]">→</span>
+              )}
+            </React.Fragment>
+          );
+        })}
+      </div>
+
+      {/* Crystal-Clear Role & Action Callout Banner */}
+      <div
+        className={`mb-4 flex flex-wrap items-center justify-center gap-2 rounded-2xl border-[1.5px] px-4 py-2.5 text-center shadow-xs ${bannerToneClasses}`}
+      >
+        <span
+          className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold tracking-wide ${badgeToneClasses}`}
+        >
+          {roleBanner.badge}
+        </span>
+        <span className="font-hand text-sm font-bold sm:text-base">
+          {roleBanner.text}
+        </span>
+      </div>
+
+      {/* Mobile / Portrait iPad Scoreboard */}
       <div className="mb-4 lg:hidden">
         <ScoreboardBar
           state={state}
           lang={lang}
-          onTimerExpired={handleTimerExpired}
+          secondsLeft={secondsLeft}
           compact
         />
       </div>
 
       <div className="grid items-start gap-5 lg:grid-cols-[1.22fr_0.78fr] lg:gap-7">
-        {/* LEFT / MAIN STAGE: Physical Card Deck + Centerpiece Dial */}
-        <section className="space-y-4 sm:space-y-5">
+        {/* LEFT / MAIN STAGE: Spectrum Card + Centerpiece Dial */}
+        <section className="space-y-3.5 sm:space-y-4">
           {state.currentCard && (
             <SpectrumCard card={state.currentCard} lang={lang} />
           )}
 
-          {/* Mobile/Tablet Clue Ribbon (shown directly above dial on <lg) */}
+          {/* Mobile/Tablet Clue Ribbon */}
           {state.clue && state.phase !== "psychic_clue" && (
             <motion.div
               initial={{ opacity: 0, scale: 0.94, y: -6 }}
@@ -506,7 +779,7 @@ export function GameScreen({
           )}
 
           {/* Centerpiece Tactile Dial */}
-          <div className="pt-1">
+          <div className="pt-0.5">
             <WavelengthDial
               angle={localAngle}
               targetAngle={state.targetAngle}
@@ -533,17 +806,35 @@ export function GameScreen({
                 state.revealResult?.pointsAwarded === 4
               }
             />
+
+            {/* Clear Point Zone Legend when shutter is open */}
+            {shutterOpen && (
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[11px] font-bold text-[#5E554D]">
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFE8E4] px-2.5 py-0.5 text-[#C43C2E]">
+                  <span className="h-2 w-2 rounded-full bg-[#FF645B]" />
+                  {lang === "th" ? "กลางเป๊ะ 4 แต้ม" : "Bullseye 4 pts"}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF0DB] px-2.5 py-0.5 text-[#B5650C]">
+                  <span className="h-2 w-2 rounded-full bg-[#FF9F43]" />
+                  {lang === "th" ? "ใกล้เคียง 3 แต้ม" : "Close 3 pts"}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF8DB] px-2.5 py-0.5 text-[#9B7208]">
+                  <span className="h-2 w-2 rounded-full bg-[#FFD166]" />
+                  {lang === "th" ? "ขอบนอก 2 แต้ม" : "Outer 2 pts"}
+                </span>
+              </div>
+            )}
           </div>
         </section>
 
-        {/* RIGHT / SIDE GAME CONSOLE: Scoreboard (lg), Clue Banner (lg), Phase Actions, Reaction Stickers */}
+        {/* RIGHT / SIDE GAME CONSOLE */}
         <aside className="mx-auto flex w-full max-w-[560px] flex-col gap-4 lg:max-w-none">
-          {/* Desktop / Landscape iPad Scoreboard */}
+          {/* Desktop Scoreboard */}
           <div className="hidden lg:block">
             <ScoreboardBar
               state={state}
               lang={lang}
-              onTimerExpired={handleTimerExpired}
+              secondsLeft={secondsLeft}
             />
           </div>
 
@@ -575,7 +866,7 @@ export function GameScreen({
                   exit={{ opacity: 0, y: -8 }}
                 >
                   {isMePsychic ? (
-                    <form onSubmit={handleClueSubmit} className="space-y-4">
+                    <form onSubmit={handleClueSubmit} className="space-y-3.5">
                       {!isOnline && (
                         <button
                           type="button"
@@ -633,7 +924,7 @@ export function GameScreen({
                           </button>
                         </div>
 
-                        <div className="flex flex-col gap-2.5">
+                        <div className="flex flex-col gap-2">
                           <input
                             id="clue-input"
                             type="text"
@@ -651,17 +942,41 @@ export function GameScreen({
                             <Send className="h-4 w-4" />
                             {t.lockClue}
                           </button>
+
+                          {/* Quick voice-chat / in-person option: no typing required */}
+                          <button
+                            type="button"
+                            onClick={handleSpokenClueSubmit}
+                            className="btn-paper inline-flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-bold text-[#5E554D] hover:text-[#27221E]"
+                          >
+                            <Mic className="h-3.5 w-3.5 text-[#3E95E5]" />
+                            {lang === "th"
+                              ? "บอกคำใบ้ด้วยเสียงแล้ว (ให้เพื่อนหมุนเข็มเลย)"
+                              : "Gave clue out loud (Start dialing now)"}
+                          </button>
                         </div>
                       </div>
                     </form>
                   ) : (
-                    <div className="py-4 text-center">
+                    <div className="space-y-3 py-3 text-center">
                       <span className="inline-block rounded-full bg-[#FFF4D6] px-3 py-1 text-xs font-bold text-[#B5720C]">
                         {psychic?.name} · {t.psychic}
                       </span>
-                      <p className="mt-2 font-hand text-sm font-semibold text-[#5E554D]">
+                      <p className="font-hand text-sm font-semibold text-[#5E554D]">
                         {t.waitingForPsychic}
                       </p>
+                      {isHost && (
+                        <button
+                          type="button"
+                          onClick={handleSpokenClueSubmit}
+                          className="btn-paper inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-[#5E554D]"
+                        >
+                          <FastForward className="h-3.5 w-3.5" />
+                          {lang === "th"
+                            ? "ข้ามไปให้ทีมหมุนเข็มเลย (โฮสต์)"
+                            : "Skip to Dialing (Host)"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </motion.div>
@@ -693,7 +1008,7 @@ export function GameScreen({
                         {t.guessInstruction}
                       </p>
 
-                      {/* Tactile D-Pad Nudge + Big 3D Coral Lock Button */}
+                      {/* Tactile Nudge + Big 3D Coral Lock Button */}
                       <div className="flex items-center justify-center gap-2.5">
                         <button
                           type="button"
@@ -733,7 +1048,7 @@ export function GameScreen({
                       </div>
                     </>
                   ) : (
-                    <div className="py-2">
+                    <div className="space-y-3 py-2">
                       {hasMyFfaLocked ? (
                         <div className="inline-flex items-center gap-1.5 rounded-xl bg-[#DFF6EC] px-4 py-2 text-xs font-bold text-[#207A57]">
                           <Check className="h-4 w-4" />
@@ -741,18 +1056,39 @@ export function GameScreen({
                         </div>
                       ) : (
                         <p className="font-hand text-sm font-bold text-[#5E554D]">
-                          {state.settings.gameMode === "teams"
-                            ? `${
-                                state.activeTeam === "A"
-                                  ? state.teamNames.A
-                                  : state.teamNames.B
-                              } ${
+                          {isOnline && isMePsychic
+                            ? lang === "th"
+                              ? `ผู้ทาย (${guesserNamesList || "เพื่อน"}) กำลังหมุนเข็ม...`
+                              : `${guesserNamesList || "Guessers"} are tuning the dial...`
+                            : state.settings.gameMode === "teams"
+                            ? `${activeTeamName} ${
                                 lang === "th"
                                   ? "กำลังปรึกษาและหมุนเข็ม..."
                                   : "is tuning the dial..."
                               }`
                             : t.waitingForGuesses}
                         </p>
+                      )}
+
+                      {/* Host immediate finish/skip control so nobody waits for timer */}
+                      {isHost && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.playLockIn();
+                            if (state.settings.gameMode === "ffa") {
+                              onForceReveal();
+                            } else {
+                              onLockGuess(localPlayerId, localAngle);
+                            }
+                          }}
+                          className="btn-paper inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-[#5E554D] hover:text-[#27221E]"
+                        >
+                          <FastForward className="h-3.5 w-3.5 text-[#FF6B5B]" />
+                          {lang === "th"
+                            ? "จบเวลาหมุนเข็มเลย (โฮสต์)"
+                            : "Finish Dialing Now (Host)"}
+                        </button>
                       )}
                     </div>
                   )}
@@ -787,17 +1123,13 @@ export function GameScreen({
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -8 }}
-                  className="space-y-4 text-center"
+                  className="space-y-3.5 text-center"
                 >
                   <div>
                     <div className="font-hand text-lg font-bold text-[#27221E]">
                       {t.stealTitle}{" "}
                       <span className="text-[#FF6B5B]">
-                        (
-                        {state.activeTeam === "A"
-                          ? state.teamNames.B
-                          : state.teamNames.A}
-                        )
+                        ({opposingTeamName})
                       </span>
                     </div>
                     <p className="mt-1 text-xs font-medium text-[#5E554D]">
@@ -806,32 +1138,64 @@ export function GameScreen({
                   </div>
 
                   {canSubmitSteal ? (
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.playClick();
+                            onSubmitSteal("left");
+                          }}
+                          className="game-btn btn-coral flex items-center justify-center gap-1.5 rounded-2xl py-3.5 font-hand text-base font-bold"
+                        >
+                          {t.stealLeft}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.playClick();
+                            onSubmitSteal("right");
+                          }}
+                          className="game-btn btn-sky flex items-center justify-center gap-1.5 rounded-2xl py-3.5 font-hand text-base font-bold"
+                        >
+                          {t.stealRight}
+                        </button>
+                      </div>
                       <button
                         type="button"
                         onClick={() => {
                           sfx.playClick();
-                          onSubmitSteal("left");
+                          onSkipSteal();
                         }}
-                        className="game-btn btn-coral flex items-center justify-center gap-1.5 rounded-2xl py-3.5 font-hand text-base font-bold"
+                        className="btn-paper inline-flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold text-[#5E554D]"
                       >
-                        {t.stealLeft}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          sfx.playClick();
-                          onSubmitSteal("right");
-                        }}
-                        className="game-btn btn-sky flex items-center justify-center gap-1.5 rounded-2xl py-3.5 font-hand text-base font-bold"
-                      >
-                        {t.stealRight}
+                        <FastForward className="h-3.5 w-3.5" />
+                        {lang === "th"
+                          ? "ข้ามการแย่งแต้ม / เปิดเฉลยเลย"
+                          : "Skip Steal & Reveal Now"}
                       </button>
                     </div>
                   ) : (
-                    <p className="py-2 text-xs font-bold text-[#5E554D]">
-                      {t.waitingForSteal}
-                    </p>
+                    <div className="space-y-2.5 py-2">
+                      <p className="text-xs font-bold text-[#5E554D]">
+                        {t.waitingForSteal}
+                      </p>
+                      {isHost && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.playClick();
+                            onSkipSteal();
+                          }}
+                          className="btn-paper inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold text-[#5E554D]"
+                        >
+                          <FastForward className="h-3.5 w-3.5" />
+                          {lang === "th"
+                            ? "ข้ามการแย่งแต้ม / เปิดเฉลยเลย (โฮสต์)"
+                            : "Skip Steal & Reveal (Host)"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </motion.div>
               )}
@@ -933,18 +1297,47 @@ export function GameScreen({
                       </div>
                     )}
 
-                  {(!isOnline || isHost) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        sfx.playPaperSlide();
-                        onNextRound();
-                      }}
-                      className="game-btn btn-ink inline-flex w-full items-center justify-center gap-2 rounded-2xl py-3.5 font-hand text-base font-bold"
-                    >
-                      {t.nextRound}
-                      <ArrowRight className="h-4 w-4" />
-                    </button>
+                  {/* Next Round (available to Host, Psychic, or Local) + End Match option */}
+                  {!isOnline || isHost || isMePsychic ? (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sfx.playPaperSlide();
+                          onNextRound();
+                        }}
+                        className="game-btn btn-ink inline-flex w-full items-center justify-center gap-2 rounded-2xl py-3.5 font-hand text-base font-bold"
+                      >
+                        {state.settings.gameMode === "teams"
+                          ? lang === "th"
+                            ? "ไปรอบถัดไป (สลับฝั่ง)"
+                            : "Next Round (Switch Team)"
+                          : t.nextRound}
+                        <ArrowRight className="h-4 w-4" />
+                      </button>
+
+                      {(!isOnline || isHost) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.playClick();
+                            onEndGame();
+                          }}
+                          className="btn-paper inline-flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold text-[#5E554D] hover:text-[#D64536]"
+                        >
+                          <Flag className="h-3.5 w-3.5" />
+                          {lang === "th"
+                            ? "จบเกม & สรุปคะแนนเลย"
+                            : "End Match & Show Scores"}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="py-1 text-xs font-bold text-[#5E554D]">
+                      {lang === "th"
+                        ? "รอโฮสต์หรือผู้ใบ้กดไปรอบถัดไป..."
+                        : "Waiting for host or psychic to start the next round..."}
+                    </p>
                   )}
                 </motion.div>
               )}

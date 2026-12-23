@@ -3,12 +3,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { BUILTIN_SPECTRUMS } from "@/data/spectrums";
 import { sfx } from "@/lib/audio";
+import { bgm } from "@/lib/bgm";
 import {
   advanceAfterReveal,
   confirmPassToPsychic,
   createInitialGameState,
+  endMatchNow,
+  forceRevealNow,
   lockGuess,
   rerollCurrentCard,
+  skipOpponentSteal,
   startNewMatch,
   submitOpponentSteal,
   submitPsychicClue,
@@ -41,6 +45,7 @@ function createPlayerId(): string {
 export function WavelengthApp() {
   const [lang, setLang] = useState<Language>("th");
   const [muted, setMuted] = useState(false);
+  const [bgmEnabled, setBgmEnabled] = useState(true);
   const [playerName, setPlayerName] = useState("");
   const [localPlayerId] = useState<string>(() => createPlayerId());
   const [customCards, setCustomCards] = useState<SpectrumCard[]>([]);
@@ -77,6 +82,7 @@ export function WavelengthApp() {
   // Hydrate persisted preferences & optional ?join=CODE invite
   useEffect(() => {
     setMuted(sfx.isMuted());
+    setBgmEnabled(bgm.isEnabled());
     setCustomCards(loadCustomCards());
     try {
       const savedName = window.localStorage.getItem("wavelength_player_name");
@@ -93,10 +99,35 @@ export function WavelengthApp() {
       setInitialJoinCode(joinParam.trim().toUpperCase());
     }
 
+    // Unlock & start BGM on the first user interaction (browser autoplay policy)
+    const handleFirstGesture = () => {
+      bgm.unlock();
+      window.removeEventListener("pointerdown", handleFirstGesture);
+      window.removeEventListener("keydown", handleFirstGesture);
+    };
+    window.addEventListener("pointerdown", handleFirstGesture, { passive: true });
+    window.addEventListener("keydown", handleFirstGesture, { passive: true });
+
+    // Pause BGM cleanly when user switches browser tabs
+    const handleVisibility = () => {
+      bgm.setDocumentHidden(document.hidden);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
     return () => {
+      window.removeEventListener("pointerdown", handleFirstGesture);
+      window.removeEventListener("keydown", handleFirstGesture);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      bgm.stop();
       peerRef.current?.destroy();
     };
   }, []);
+
+  // Switch BGM mood smoothly between Home/Lobby ("menu") and Active Match ("game")
+  const isPlayingMatch = gameState !== null && gameState.phase !== "lobby";
+  useEffect(() => {
+    bgm.setTrack(isPlayingMatch ? "game" : "menu");
+  }, [isPlayingMatch]);
 
   const handlePlayerNameChange = (name: string) => {
     setPlayerName(name);
@@ -122,6 +153,13 @@ export function WavelengthApp() {
     sfx.setMuted(next);
     setMuted(next);
     if (!next) sfx.playClick();
+  };
+
+  const handleToggleBgm = () => {
+    const next = !bgmEnabled;
+    bgm.setEnabled(next);
+    setBgmEnabled(next);
+    sfx.playClick();
   };
 
   const commitHostState = useCallback(
@@ -223,6 +261,22 @@ export function WavelengthApp() {
         }
         case "SUBMIT_STEAL": {
           commitHostState((prev) => submitOpponentSteal(prev, action.side));
+          break;
+        }
+        case "SKIP_STEAL": {
+          commitHostState((prev) => skipOpponentSteal(prev));
+          break;
+        }
+        case "FORCE_REVEAL": {
+          commitHostState((prev) => forceRevealNow(prev));
+          break;
+        }
+        case "NEXT_ROUND": {
+          commitHostState((prev) => advanceAfterReveal(prev));
+          break;
+        }
+        case "END_GAME": {
+          commitHostState((prev) => endMatchNow(prev));
           break;
         }
         case "SYNC_CUSTOM_CARDS": {
@@ -386,10 +440,11 @@ export function WavelengthApp() {
     }));
   };
 
-  const handleAddLocalPlayer = (name: string) => {
+  const handleAddLocalPlayer = (name: string, team?: TeamId) => {
     commitHostState((prev) => {
       const teamACount = prev.players.filter((p) => p.team === "A").length;
       const teamBCount = prev.players.filter((p) => p.team === "B").length;
+      const chosenTeam: TeamId = team ?? (teamACount <= teamBCount ? "A" : "B");
       return {
         ...prev,
         players: [
@@ -397,7 +452,7 @@ export function WavelengthApp() {
           {
             id: createPlayerId(),
             name,
-            team: teamACount <= teamBCount ? "A" : "B",
+            team: chosenTeam,
             color: PLAYER_COLORS[prev.players.length % PLAYER_COLORS.length],
             score: 0,
             isHost: false,
@@ -406,6 +461,28 @@ export function WavelengthApp() {
         ],
       };
     });
+  };
+
+  const handleRenamePlayer = (playerId: string, name: string) => {
+    const trimmed = name.trim().slice(0, 20);
+    if (!trimmed) return;
+    if (playerId === localPlayerId) {
+      handlePlayerNameChange(trimmed);
+    }
+    if (gameState?.connection === "online" && !isHost) {
+      peerRef.current?.sendAction({
+        type: "UPDATE_PLAYER",
+        playerId,
+        name: trimmed,
+      });
+      return;
+    }
+    commitHostState((prev) => ({
+      ...prev,
+      players: prev.players.map((p) =>
+        p.id === playerId ? { ...p, name: trimmed } : p
+      ),
+    }));
   };
 
   const handleRemoveLocalPlayer = (playerId: string) => {
@@ -508,8 +585,48 @@ export function WavelengthApp() {
     commitHostState((prev) => submitOpponentSteal(prev, side));
   };
 
+  const handleSkipSteal = () => {
+    if (gameState?.connection === "online" && !isHost) {
+      peerRef.current?.sendAction({
+        type: "SKIP_STEAL",
+        playerId: localPlayerId,
+      });
+      return;
+    }
+    commitHostState((prev) => skipOpponentSteal(prev));
+  };
+
+  const handleForceReveal = () => {
+    if (gameState?.connection === "online" && !isHost) {
+      peerRef.current?.sendAction({
+        type: "FORCE_REVEAL",
+        playerId: localPlayerId,
+      });
+      return;
+    }
+    commitHostState((prev) => forceRevealNow(prev));
+  };
+
   const handleNextRound = () => {
+    if (gameState?.connection === "online" && !isHost) {
+      peerRef.current?.sendAction({
+        type: "NEXT_ROUND",
+        playerId: localPlayerId,
+      });
+      return;
+    }
     commitHostState((prev) => advanceAfterReveal(prev));
+  };
+
+  const handleEndGame = () => {
+    if (gameState?.connection === "online" && !isHost) {
+      peerRef.current?.sendAction({
+        type: "END_GAME",
+        playerId: localPlayerId,
+      });
+      return;
+    }
+    commitHostState((prev) => endMatchNow(prev));
   };
 
   const handleBackToLobby = () => {
@@ -541,6 +658,10 @@ export function WavelengthApp() {
     }
   };
 
+  const localPlayerInRoom = gameState?.players.find(
+    (p) => p.id === localPlayerId
+  );
+
   return (
     <div className="relative flex min-h-dvh flex-col">
       <TabletopBackdrop
@@ -553,8 +674,16 @@ export function WavelengthApp() {
         onToggleLang={handleToggleLang}
         muted={muted}
         onToggleMute={handleToggleMute}
+        bgmEnabled={bgmEnabled}
+        onToggleBgm={handleToggleBgm}
         roomCode={gameState?.roomCode}
         connection={gameState?.connection}
+        currentPlayerName={localPlayerInRoom?.name}
+        onRenameSelf={
+          localPlayerInRoom
+            ? (nextName) => handleRenamePlayer(localPlayerId, nextName)
+            : undefined
+        }
         onOpenHowTo={() => setHowToOpen(true)}
         onOpenDecks={() => setDecksOpen(true)}
         onLeaveRoom={gameState ? handleLeaveRoom : undefined}
@@ -584,6 +713,7 @@ export function WavelengthApp() {
             onUpdateSettings={handleUpdateSettings}
             onAddLocalPlayer={handleAddLocalPlayer}
             onRemoveLocalPlayer={handleRemoveLocalPlayer}
+            onRenamePlayer={handleRenamePlayer}
             onSwitchTeam={handleSwitchTeam}
             onRenameTeam={handleRenameTeam}
             onStartGame={handleStartGame}
@@ -601,7 +731,10 @@ export function WavelengthApp() {
             onDialChange={handleDialChange}
             onLockGuess={handleLockGuess}
             onSubmitSteal={handleSubmitSteal}
+            onSkipSteal={handleSkipSteal}
+            onForceReveal={handleForceReveal}
             onNextRound={handleNextRound}
+            onEndGame={handleEndGame}
             onPlayAgain={handleStartGame}
             onBackToLobby={handleBackToLobby}
             onSendReaction={handleSendReaction}

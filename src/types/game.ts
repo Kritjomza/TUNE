@@ -140,7 +140,10 @@ export type PeerAction =
   | { type: "REROLL_CARD"; playerId: string }
   | { type: "LOCK_GUESS"; playerId: string; angle: number }
   | { type: "SUBMIT_STEAL"; playerId: string; side: "left" | "right" }
+  | { type: "SKIP_STEAL"; playerId: string }
+  | { type: "FORCE_REVEAL"; playerId: string }
   | { type: "NEXT_ROUND"; playerId: string }
+  | { type: "END_GAME"; playerId: string }
   | { type: "SYNC_CUSTOM_CARDS"; cards: SpectrumCard[] }
   | { type: "SEND_REACTION"; reaction: ReactionId; senderName: string };
 

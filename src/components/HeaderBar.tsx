@@ -7,8 +7,11 @@ import {
   Copy,
   HelpCircle,
   LogOut,
+  Music,
+  Pencil,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { sfx } from "@/lib/audio";
 import { UI_TEXT } from "@/lib/i18n";
@@ -19,8 +22,12 @@ interface HeaderBarProps {
   onToggleLang: () => void;
   muted: boolean;
   onToggleMute: () => void;
+  bgmEnabled: boolean;
+  onToggleBgm: () => void;
   roomCode?: string;
   connection?: PlayConnection | null;
+  currentPlayerName?: string;
+  onRenameSelf?: (name: string) => void;
   onOpenHowTo: () => void;
   onOpenDecks: () => void;
   onLeaveRoom?: () => void;
@@ -31,14 +38,36 @@ export function HeaderBar({
   onToggleLang,
   muted,
   onToggleMute,
+  bgmEnabled,
+  onToggleBgm,
   roomCode,
   connection,
+  currentPlayerName,
+  onRenameSelf,
   onOpenHowTo,
   onOpenDecks,
   onLeaveRoom,
 }: HeaderBarProps) {
   const t = UI_TEXT[lang];
   const [copied, setCopied] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
+
+  const startEditName = () => {
+    sfx.playClick();
+    setNameDraft(currentPlayerName ?? "");
+    setEditingName(true);
+  };
+
+  const commitEditName = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const clean = nameDraft.trim();
+    if (clean && onRenameSelf) {
+      sfx.playClick();
+      onRenameSelf(clean);
+    }
+    setEditingName(false);
+  };
 
   const handleCopyCode = async () => {
     if (!roomCode) return;
@@ -121,6 +150,53 @@ export function HeaderBar({
 
         {/* Utility Controls */}
         <div className="flex items-center gap-1.5 sm:gap-2">
+          {currentPlayerName && onRenameSelf && (
+            editingName ? (
+              <form
+                onSubmit={commitEditName}
+                className="flex items-center gap-1 rounded-xl border-[1.5px] border-[#3E95E5] bg-[#FFFFFF] px-2 py-1 shadow-xs"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={20}
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setEditingName(false);
+                  }}
+                  className="w-24 bg-transparent text-xs font-bold text-[#27221E] focus:outline-none sm:w-28"
+                  placeholder={t.yourNamePlaceholder}
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#2FA376] p-1 text-white hover:bg-[#207A57]"
+                  aria-label={lang === "th" ? "บันทึกชื่อ" : "Save name"}
+                >
+                  <Check className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingName(false)}
+                  className="rounded-lg p-1 text-[#93877C] hover:text-[#27221E]"
+                  aria-label={lang === "th" ? "ยกเลิก" : "Cancel"}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={startEditName}
+                className="btn-paper hidden h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-bold text-[#27221E] sm:inline-flex"
+                title={lang === "th" ? "เปลี่ยนชื่อของคุณ" : "Change your name"}
+              >
+                <span className="max-w-[96px] truncate">{currentPlayerName}</span>
+                <Pencil className="h-3 w-3 text-[#5E554D]" />
+              </button>
+            )
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -161,10 +237,62 @@ export function HeaderBar({
 
           <button
             type="button"
+            onClick={onToggleBgm}
+            className="btn-paper relative inline-flex h-9 w-9 items-center justify-center rounded-xl"
+            aria-label={
+              lang === "th"
+                ? bgmEnabled
+                  ? "ปิดเพลงพื้นหลัง (BGM)"
+                  : "เปิดเพลงพื้นหลัง (BGM)"
+                : bgmEnabled
+                ? "Mute Background Music (BGM)"
+                : "Play Background Music (BGM)"
+            }
+            title={
+              lang === "th"
+                ? bgmEnabled
+                  ? "เพลงพื้นหลัง: เปิด (คลิกเพื่อปิด)"
+                  : "เพลงพื้นหลัง: ปิด (คลิกเพื่อเปิด)"
+                : bgmEnabled
+                ? "BGM: On (click to mute)"
+                : "BGM: Off (click to play)"
+            }
+          >
+            <Music
+              className={`h-4 w-4 transition-colors ${
+                bgmEnabled ? "text-[#FF6B5B]" : "text-[#93877C] opacity-60"
+              }`}
+            />
+            {!bgmEnabled && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute h-[1.8px] w-5 -rotate-45 rounded-full bg-[#93877C]"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleMute}
             className="btn-paper inline-flex h-9 w-9 items-center justify-center rounded-xl"
-            aria-label={muted ? "Unmute SFX" : "Mute SFX"}
-            title={muted ? "Unmute SFX" : "Mute SFX"}
+            aria-label={
+              lang === "th"
+                ? muted
+                  ? "เปิดเสียงเอฟเฟกต์ (SFX)"
+                  : "ปิดเสียงเอฟเฟกต์ (SFX)"
+                : muted
+                ? "Unmute SFX"
+                : "Mute SFX"
+            }
+            title={
+              lang === "th"
+                ? muted
+                  ? "เสียงเอฟเฟกต์: ปิด"
+                  : "เสียงเอฟเฟกต์: เปิด"
+                : muted
+                ? "SFX: Off"
+                : "SFX: On"
+            }
           >
             {muted ? (
               <VolumeX className="h-4 w-4 text-[#93877C]" />
